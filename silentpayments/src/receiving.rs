@@ -474,11 +474,100 @@ impl Receiver {
 
 #[cfg(test)]
 mod tests {
-    use secp256k1::{Secp256k1, SecretKey};
+    use secp256k1::{PublicKey, Secp256k1, SecretKey, XOnlyPublicKey};
 
-    use crate::SpVersion;
+    use crate::utils::common::{calculate_P_n, calculate_t_n, SharedSecret};
+    use crate::{Network, SpVersion};
 
-    use super::Label;
+    use super::{Label, Receiver};
+
+    /// Returns a receiver with one label (m=1) registered, the ECDH shared
+    /// secret to scan with, the registered label and the spend pubkey.
+    fn scan_test_setup() -> (Receiver, SharedSecret, Label, PublicKey) {
+        let secp = Secp256k1::new();
+        let b_scan = SecretKey::from_slice(&[1u8; 32]).unwrap();
+        let B_spend = SecretKey::from_slice(&[2u8; 32]).unwrap().public_key(&secp);
+        let change_label = Label::new(b_scan, 0);
+        let mut receiver = Receiver::new(
+            SpVersion::ZERO,
+            b_scan.public_key(&secp),
+            B_spend,
+            change_label,
+            Network::Mainnet,
+        )
+        .unwrap();
+        let label = Label::new(b_scan, 1);
+        receiver.add_label(label.clone()).unwrap();
+        let shared_secret =
+            SharedSecret(SecretKey::from_slice(&[3u8; 32]).unwrap().public_key(&secp));
+        (receiver, shared_secret, label, B_spend)
+    }
+
+    fn output_at_k(shared_secret: &SharedSecret, B_spend: &PublicKey, k: u32) -> PublicKey {
+        let t_k = calculate_t_n(shared_secret, k).unwrap();
+        calculate_P_n(B_spend, t_k.into()).unwrap()
+    }
+
+    fn labeled(output: &PublicKey, label: &Label) -> PublicKey {
+        let secp = Secp256k1::new();
+        let mG = SecretKey::from_slice(&label.as_inner().to_be_bytes())
+            .unwrap()
+            .public_key(&secp);
+        output.combine(&mG).unwrap()
+    }
+
+    fn xonly(p: &PublicKey) -> XOnlyPublicKey {
+        p.x_only_public_key().0
+    }
+
+    #[test]
+    fn scan_honest_sender_finds_all_outputs() {
+        let (receiver, shared_secret, label, B_spend) = scan_test_setup();
+        let plain_k0 = output_at_k(&shared_secret, &B_spend, 0);
+        let labeled_k1 = labeled(&output_at_k(&shared_secret, &B_spend, 1), &label);
+
+        let found = receiver
+            .scan_transaction(&shared_secret, &[xonly(&plain_k0), xonly(&labeled_k1)])
+            .unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found.get(&None).unwrap().contains_key(&xonly(&plain_k0)));
+        assert!(found
+            .get(&Some(label))
+            .unwrap()
+            .contains_key(&xonly(&labeled_k1)));
+    }
+
+    #[test]
+    fn scan_same_k_lowest_index_wins_labeled_first() {
+        // A malicious sender reuses k=0 for both a labeled and a plain
+        // output. Per the BIP352 reference scanner, the output with the
+        // lowest index must win, even if the later one is the direct match.
+        let (receiver, shared_secret, label, B_spend) = scan_test_setup();
+        let plain_k0 = output_at_k(&shared_secret, &B_spend, 0);
+        let labeled_k0 = labeled(&plain_k0, &label);
+
+        let found = receiver
+            .scan_transaction(&shared_secret, &[xonly(&labeled_k0), xonly(&plain_k0)])
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found
+            .get(&Some(label))
+            .unwrap()
+            .contains_key(&xonly(&labeled_k0)));
+    }
+
+    #[test]
+    fn scan_same_k_lowest_index_wins_plain_first() {
+        let (receiver, shared_secret, label, B_spend) = scan_test_setup();
+        let plain_k0 = output_at_k(&shared_secret, &B_spend, 0);
+        let labeled_k0 = labeled(&plain_k0, &label);
+
+        let found = receiver
+            .scan_transaction(&shared_secret, &[xonly(&plain_k0), xonly(&labeled_k0)])
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found.get(&None).unwrap().contains_key(&xonly(&plain_k0)));
+    }
 
     #[test]
     fn string_to_label_success() {
